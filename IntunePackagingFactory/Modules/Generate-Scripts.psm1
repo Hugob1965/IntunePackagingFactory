@@ -1,130 +1,65 @@
-function Get-MsiProperty {
-
+function New-IntuneInstallScripts {
+    [CmdletBinding()]
     param(
-        [string]$MsiPath,
-        [string]$Property
+        [Parameter(Mandatory)]
+        [ValidateScript({ Test-Path -LiteralPath $_ -PathType Container })]
+        [string]$SourceFolder,
+
+        [Parameter(Mandatory)]
+        [string]$InstallCommand,
+
+        [Parameter(Mandatory)]
+        [string]$UninstallCommand,
+
+        [Parameter(Mandatory)]
+        [string]$OutputFolder
     )
 
-    try {
-
-        $WindowsInstaller = New-Object -ComObject WindowsInstaller.Installer
-
-        $Database = $WindowsInstaller.GetType().InvokeMember(
-            "OpenDatabase",
-            "InvokeMethod",
-            $null,
-            $WindowsInstaller,
-            @($MsiPath, 0)
-        )
-
-        $Query = "SELECT Value FROM Property WHERE Property='$Property'"
-
-        $View = $Database.GetType().InvokeMember(
-            "OpenView",
-            "InvokeMethod",
-            $null,
-            $Database,
-            ($Query)
-        )
-
-        $View.GetType().InvokeMember(
-            "Execute",
-            "InvokeMethod",
-            $null,
-            $View,
-            $null
-        )
-
-        $Record = $View.GetType().InvokeMember(
-            "Fetch",
-            "InvokeMethod",
-            $null,
-            $View,
-            $null
-        )
-
-        if ($Record) {
-            return $Record.StringData(1)
-        }
-
+    $source = (Resolve-Path -LiteralPath $SourceFolder -ErrorAction Stop).ProviderPath
+    if (-not (Test-Path -LiteralPath $OutputFolder -PathType Container)) {
+        [void](New-Item -ItemType Directory -Path $OutputFolder -Force -ErrorAction Stop)
     }
-    catch {
-        return $null
+    $output = (Resolve-Path -LiteralPath $OutputFolder -ErrorAction Stop).ProviderPath
+
+    # Commands are supplied explicitly: the tool must not guess vendor-specific EXE switches.
+    $installScript = @'
+$ErrorActionPreference = 'Stop'
+$SourcePath = Split-Path -Parent $MyInvocation.MyCommand.Path
+$InstallCommand = __INSTALL_COMMAND__
+$InstallArguments = __INSTALL_ARGUMENTS__
+$process = Start-Process -FilePath $InstallCommand -ArgumentList $InstallArguments -WorkingDirectory $SourcePath -Wait -PassThru
+if ($process.ExitCode -notin @(0, 3010)) { throw "Installer failed with exit code $($process.ExitCode)." }
+exit $process.ExitCode
+'@
+    $uninstallScript = @'
+$ErrorActionPreference = 'Stop'
+$UninstallCommand = __UNINSTALL_COMMAND__
+$UninstallArguments = __UNINSTALL_ARGUMENTS__
+$process = Start-Process -FilePath $UninstallCommand -ArgumentList $UninstallArguments -Wait -PassThru
+if ($process.ExitCode -notin @(0, 3010, 1605, 1614)) { throw "Uninstaller failed with exit code $($process.ExitCode)." }
+exit $process.ExitCode
+'@
+
+    # Accept a command line and split its executable from arguments without evaluating it.
+    $parseCommand = {
+        param([string]$CommandLine)
+        $match = [regex]::Match($CommandLine, '^\s*(?:"(?<exe>[^"]+)"|(?<exe>\S+))(?:\s+(?<args>.*))?$')
+        if (-not $match.Success) { throw "Invalid command line: $CommandLine" }
+        return @($match.Groups['exe'].Value, $match.Groups['args'].Value)
     }
+    $installParts = & $parseCommand $InstallCommand
+    $uninstallParts = & $parseCommand $UninstallCommand
+    $installScript = $installScript.Replace('__INSTALL_COMMAND__', (ConvertTo-Json -InputObject $installParts[0] -Compress))
+    $installScript = $installScript.Replace('__INSTALL_ARGUMENTS__', (ConvertTo-Json -InputObject $installParts[1] -Compress))
+    $uninstallScript = $uninstallScript.Replace('__UNINSTALL_COMMAND__', (ConvertTo-Json -InputObject $uninstallParts[0] -Compress))
+    $uninstallScript = $uninstallScript.Replace('__UNINSTALL_ARGUMENTS__', (ConvertTo-Json -InputObject $uninstallParts[1] -Compress))
+
+    $installPath = Join-Path $output 'Install.ps1'
+    $uninstallPath = Join-Path $output 'Uninstall.ps1'
+    Set-Content -LiteralPath $installPath -Value $installScript -Encoding UTF8 -ErrorAction Stop
+    Set-Content -LiteralPath $uninstallPath -Value $uninstallScript -Encoding UTF8 -ErrorAction Stop
+
+    [PSCustomObject]@{ InstallScript = $installPath; UninstallScript = $uninstallPath; SourceFolder = $source }
 }
 
-function Analyze-Package {
-
-    param(
-        [string]$PackagePath
-    )
-
-    Write-Host ""
-    Write-Host "Analyzing Package..." -ForegroundColor Cyan
-    Write-Host ""
-
-    $MSI = Get-ChildItem $PackagePath -Filter "*.msi" -Recurse -ErrorAction SilentlyContinue
-    $EXE = Get-ChildItem $PackagePath -Filter "*.exe" -Recurse -ErrorAction SilentlyContinue
-    $MST = Get-ChildItem $PackagePath -Filter "*.mst" -Recurse -ErrorAction SilentlyContinue
-    $MSP = Get-ChildItem $PackagePath -Filter "*.msp" -Recurse -ErrorAction SilentlyContinue
-
-    $InstallerType = "Unknown"
-
-    if ($MSI) {
-        $InstallerType = "MSI"
-    }
-    elseif ($EXE) {
-        $InstallerType = "EXE"
-    }
-
-    $ProductName = $null
-    $ProductVersion = $null
-    $Manufacturer = $null
-    $ProductCode = $null
-
-    if ($MSI) {
-
-        $ProductName = Get-MsiProperty `
-            -MsiPath $MSI[0].FullName `
-            -Property "ProductName"
-
-        $ProductVersion = Get-MsiProperty `
-            -MsiPath $MSI[0].FullName `
-            -Property "ProductVersion"
-
-        $Manufacturer = Get-MsiProperty `
-            -MsiPath $MSI[0].FullName `
-            -Property "Manufacturer"
-
-        $ProductCode = Get-MsiProperty `
-            -MsiPath $MSI[0].FullName `
-            -Property "ProductCode"
-    }
-
-    [PSCustomObject]@{
-
-        PackagePath = $PackagePath
-
-        InstallerType = $InstallerType
-
-        ProductName = $ProductName
-
-        ProductVersion = $ProductVersion
-
-        Manufacturer = $Manufacturer
-
-        ProductCode = $ProductCode
-
-        MSI_Count = $MSI.Count
-
-        EXE_Count = $EXE.Count
-
-        MST_Count = $MST.Count
-
-        MSP_Count = $MSP.Count
-
-        MSI_Path = if($MSI){$MSI[0].FullName}else{$null}
-    }
-}
-
-Export-ModuleMember -Function Analyze-Package
+Export-ModuleMember -Function New-IntuneInstallScripts
