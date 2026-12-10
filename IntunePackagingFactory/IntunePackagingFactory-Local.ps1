@@ -1,59 +1,34 @@
-[CmdletBinding()]
-param()
+[CmdletBinding()] param()
 
 $ErrorActionPreference = 'Stop'
-
-if ($env:OS -ne 'Windows_NT') {
-    throw 'This application requires Windows.'
-}
+if ($env:OS -ne 'Windows_NT') { throw 'Deze toepassing werkt alleen onder Windows.' }
 
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 
 $scriptRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
-$toolPath = Join-Path $scriptRoot 'Tools\IntuneWinAppUtil.exe'
+$intuneWinTool = Join-Path $scriptRoot 'Tools\IntuneWinAppUtil.exe'
 
 function Get-MsiMetadata {
     param([Parameter(Mandatory)][string]$MsiPath)
-
-    $installer = $null
-    $database = $null
-    $view = $null
-    $record = $null
-
-    $result = [ordered]@{
-        ProductName = $null
-        ProductVersion = $null
-        Manufacturer = $null
-        ProductCode = $null
-    }
-
+    $installer = $null; $database = $null; $view = $null; $record = $null
+    $metadata = [ordered]@{ ProductName=$null; ProductVersion=$null; Manufacturer=$null; ProductCode=$null }
     try {
         $resolved = (Resolve-Path -LiteralPath $MsiPath -ErrorAction Stop).ProviderPath
         $installer = New-Object -ComObject WindowsInstaller.Installer
         $database = $installer.OpenDatabase($resolved, 0)
         $view = $database.OpenView('SELECT `Property`, `Value` FROM `Property`')
         $view.Execute()
-
         while ($null -ne ($record = $view.Fetch())) {
             $name = $record.StringData(1)
-            $value = $record.StringData(2)
-
-            if ($result.Contains($name)) {
-                $result[$name] = $value
-            }
-
-            [void][Runtime.InteropServices.Marshal]::ReleaseComObject($record)
-            $record = $null
+            if ($metadata.Contains($name)) { $metadata[$name] = $record.StringData(2) }
+            [void][Runtime.InteropServices.Marshal]::ReleaseComObject($record); $record=$null
         }
-
-        [PSCustomObject]$result
+        [PSCustomObject]$metadata
     }
-    catch {
-        throw "MSI metadata could not be read: $($_.Exception.Message)"
-    }
+    catch { throw "MSI-metagegevens konden niet worden gelezen: $($_.Exception.Message)" }
     finally {
-        foreach ($object in @($record, $view, $database, $installer)) {
+        foreach ($object in @($record,$view,$database,$installer)) {
             if ($null -ne $object -and [Runtime.InteropServices.Marshal]::IsComObject($object)) {
                 [void][Runtime.InteropServices.Marshal]::ReleaseComObject($object)
             }
@@ -62,596 +37,299 @@ function Get-MsiMetadata {
 }
 
 function Get-PackageInfo {
-    param([Parameter(Mandatory)][string]$PackageFolder)
+    param([Parameter(Mandatory)][string]$Folder)
+    $folder = (Resolve-Path -LiteralPath $Folder -ErrorAction Stop).ProviderPath
+    $files = @(Get-ChildItem -LiteralPath $folder -File -Recurse -ErrorAction Stop)
+    $msi = @($files | Where-Object Extension -IEQ '.msi' | Sort-Object FullName)
+    $exe = @($files | Where-Object Extension -IEQ '.exe' | Sort-Object FullName)
 
-    $packageFolder = (Resolve-Path -LiteralPath $PackageFolder -ErrorAction Stop).ProviderPath
-    $files = @(Get-ChildItem -LiteralPath $packageFolder -File -Recurse -ErrorAction Stop)
-    $msiFiles = @($files | Where-Object { $_.Extension -ieq '.msi' } | Sort-Object FullName)
-    $exeFiles = @($files | Where-Object { $_.Extension -ieq '.exe' } | Sort-Object FullName)
-
-    if ($msiFiles.Count -gt 0) {
-        $setup = $msiFiles |
-            Where-Object { $_.DirectoryName -eq $packageFolder } |
-            Select-Object -First 1
-
-        if ($null -eq $setup) {
-            $setup = $msiFiles[0]
-        }
-
-        $metadata = Get-MsiMetadata -MsiPath $setup.FullName
-
-        [PSCustomObject]@{
-            PackageFolder = $packageFolder
-            InstallerType = 'MSI'
-            SetupFile = $setup.FullName
-            SetupName = $setup.Name
-            SetupRelativePath = $setup.FullName.Substring($packageFolder.TrimEnd('\').Length).TrimStart('\', '/')
-            Metadata = $metadata
-        }
+    if ($msi.Count -gt 0) {
+        $setup = $msi | Where-Object { $_.DirectoryName -eq $folder } | Select-Object -First 1
+        if (-not $setup) { $setup=$msi[0] }
+        $metadata=Get-MsiMetadata -MsiPath $setup.FullName
+        [PSCustomObject]@{ Folder=$folder; Type='MSI'; Setup=$setup; RelativeSetup=$setup.FullName.Substring($folder.TrimEnd('\').Length).TrimStart('\','/'); Metadata=$metadata }
     }
-    elseif ($exeFiles.Count -gt 0) {
-        $setup = $exeFiles |
-            Where-Object { $_.Name -notmatch '^(Deploy-Application|PSAppDeployToolkit)\.exe$' } |
-            Select-Object -First 1
-
-        if ($null -eq $setup) {
-            $setup = $exeFiles[0]
-        }
-
-        $versionInfo = $setup.VersionInfo
-        $metadata = [PSCustomObject]@{
-            ProductName = $versionInfo.ProductName
-            ProductVersion = $versionInfo.ProductVersion
-            Manufacturer = $versionInfo.CompanyName
-            ProductCode = $null
-        }
-
-        if ([string]::IsNullOrWhiteSpace($metadata.ProductName)) {
-            $metadata.ProductName = [IO.Path]::GetFileNameWithoutExtension($setup.Name)
-        }
-
-        [PSCustomObject]@{
-            PackageFolder = $packageFolder
-            InstallerType = 'EXE'
-            SetupFile = $setup.FullName
-            SetupName = $setup.Name
-            SetupRelativePath = $setup.FullName.Substring($packageFolder.TrimEnd('\').Length).TrimStart('\', '/')
-            Metadata = $metadata
-        }
+    elseif ($exe.Count -gt 0) {
+        $setup=$exe | Where-Object { $_.Name -notmatch '^(Deploy-Application|PSAppDeployToolkit)\.exe$' } | Select-Object -First 1
+        if (-not $setup) { $setup=$exe[0] }
+        $vi=$setup.VersionInfo
+        $metadata=[PSCustomObject]@{ ProductName=$vi.ProductName; ProductVersion=$vi.ProductVersion; Manufacturer=$vi.CompanyName; ProductCode=$null }
+        if (-not $metadata.ProductName) { $metadata.ProductName=[IO.Path]::GetFileNameWithoutExtension($setup.Name) }
+        [PSCustomObject]@{ Folder=$folder; Type='EXE'; Setup=$setup; RelativeSetup=$setup.FullName.Substring($folder.TrimEnd('\').Length).TrimStart('\','/'); Metadata=$metadata }
     }
-    else {
-        throw "No MSI or EXE installer was found in '$packageFolder'."
-    }
+    else { throw "Geen MSI- of EXE-installatiebestand gevonden in '$folder'." }
 }
 
 function Split-CommandLine {
     param([Parameter(Mandatory)][string]$CommandLine)
-
-    $match = [regex]::Match(
-        $CommandLine,
-        '^\s*(?:"(?<file>[^"]+)"|(?<file>\S+))(?:\s+(?<args>.*))?$'
-    )
-
-    if (-not $match.Success) {
-        throw "Invalid command line: $CommandLine"
-    }
-
-    [PSCustomObject]@{
-        File = $match.Groups['file'].Value
-        Arguments = $match.Groups['args'].Value
-    }
+    $match=[regex]::Match($CommandLine,'^\s*(?:"(?<file>[^"]+)"|(?<file>\S+))(?:\s+(?<args>.*))?$')
+    if (-not $match.Success) { throw "Ongeldige opdrachtregel: $CommandLine" }
+    [PSCustomObject]@{ File=$match.Groups['file'].Value; Arguments=$match.Groups['args'].Value }
 }
 
-function Quote-PowerShellString {
-    param([AllowEmptyString()][string]$Value)
-    ConvertTo-Json -InputObject $Value -Compress
-}
+function Write-Scripts {
+    param($Package,[string]$Stage,[string]$InstallCommand,[string]$UninstallCommand,[bool]$Install,[bool]$Uninstall,[bool]$Detect)
 
-function Write-PackageScripts {
-    param(
-        [Parameter(Mandatory)]$Package,
-        [Parameter(Mandatory)][string]$Folder,
-        [Parameter(Mandatory)][string]$InstallCommand,
-        [Parameter(Mandatory)][string]$UninstallCommand,
-        [bool]$GenerateInstall,
-        [bool]$GenerateUninstall,
-        [bool]$GenerateDetect
-    )
-
-    if ($Package.InstallerType -eq 'MSI') {
-        $installFile = 'msiexec.exe'
-        $installArguments = "/i `"$($Package.SetupRelativePath)`" /qn /norestart"
-        $uninstallFile = 'msiexec.exe'
-        $uninstallArguments = "/x $($Package.Metadata.ProductCode) /qn /norestart"
+    if ($Package.Type -eq 'MSI') {
+        $installFile='msiexec.exe'; $installArgs="/i `"$($Package.RelativeSetup)`" /qn /norestart"
+        $uninstallFile='msiexec.exe'; $uninstallArgs="/x $($Package.Metadata.ProductCode) /qn /norestart"
     }
     else {
-        $install = Split-CommandLine -CommandLine $InstallCommand
-        $uninstall = Split-CommandLine -CommandLine $UninstallCommand
-        $installFile = $install.File
-        $installArguments = $install.Arguments
-        $uninstallFile = $uninstall.File
-        $uninstallArguments = $uninstall.Arguments
+        $i=Split-CommandLine $InstallCommand; $u=Split-CommandLine $UninstallCommand
+        $installFile=$i.File; $installArgs=$i.Arguments
+        $uninstallFile=$u.File; $uninstallArgs=$u.Arguments
     }
 
-    $installScript = @"
-`$ErrorActionPreference = 'Stop'
-`$folder = Split-Path -Parent `$MyInvocation.MyCommand.Path
-`$file = $(Quote-PowerShellString $installFile)
-`$arguments = $(Quote-PowerShellString $installArguments)
-if (-not [IO.Path]::IsPathRooted(`$file) -and (Test-Path -LiteralPath (Join-Path `$folder `$file))) {
-    `$file = Join-Path `$folder `$file
-}
-`$process = Start-Process -FilePath `$file -ArgumentList `$arguments -WorkingDirectory `$folder -Wait -PassThru
-if (`$process.ExitCode -notin @(0,3010)) { throw "Install failed with exit code `$(`$process.ExitCode)." }
+    $installJson=(ConvertTo-Json -InputObject $installFile -Compress)
+    $installArgsJson=(ConvertTo-Json -InputObject $installArgs -Compress)
+    $uninstallJson=(ConvertTo-Json -InputObject $uninstallFile -Compress)
+    $uninstallArgsJson=(ConvertTo-Json -InputObject $uninstallArgs -Compress)
+
+    $installScript=@"
+`$ErrorActionPreference='Stop'
+`$folder=Split-Path -Parent `$MyInvocation.MyCommand.Path
+`$file=$installJson
+`$arguments=$installArgsJson
+if (-not [IO.Path]::IsPathRooted(`$file) -and (Test-Path -LiteralPath (Join-Path `$folder `$file))) { `$file=Join-Path `$folder `$file }
+`$p=Start-Process -FilePath `$file -ArgumentList `$arguments -WorkingDirectory `$folder -Wait -PassThru
+if (`$p.ExitCode -notin @(0,3010)) { throw "Installatie mislukt met exitcode `$(`$p.ExitCode)." }
 exit 0
 "@
 
-    $uninstallScript = @"
-`$ErrorActionPreference = 'Stop'
-`$folder = Split-Path -Parent `$MyInvocation.MyCommand.Path
-`$file = $(Quote-PowerShellString $uninstallFile)
-`$arguments = $(Quote-PowerShellString $uninstallArguments)
-if (-not [IO.Path]::IsPathRooted(`$file) -and (Test-Path -LiteralPath (Join-Path `$folder `$file))) {
-    `$file = Join-Path `$folder `$file
-}
-`$process = Start-Process -FilePath `$file -ArgumentList `$arguments -WorkingDirectory `$folder -Wait -PassThru
-if (`$process.ExitCode -notin @(0,3010,1605,1614)) { throw "Uninstall failed with exit code `$(`$process.ExitCode)." }
+    $uninstallScript=@"
+`$ErrorActionPreference='Stop'
+`$folder=Split-Path -Parent `$MyInvocation.MyCommand.Path
+`$file=$uninstallJson
+`$arguments=$uninstallArgsJson
+if (-not [IO.Path]::IsPathRooted(`$file) -and (Test-Path -LiteralPath (Join-Path `$folder `$file))) { `$file=Join-Path `$folder `$file }
+`$p=Start-Process -FilePath `$file -ArgumentList `$arguments -WorkingDirectory `$folder -Wait -PassThru
+if (`$p.ExitCode -notin @(0,3010,1605,1614)) { throw "Verwijdering mislukt met exitcode `$(`$p.ExitCode)." }
 exit 0
 "@
 
-    if ($Package.InstallerType -eq 'MSI' -and $Package.Metadata.ProductCode) {
-        $productCode = Quote-PowerShellString $Package.Metadata.ProductCode
-        $detectScript = @"
-`$ErrorActionPreference = 'Stop'
-`$productCode = $productCode
-`$guid = (`$productCode -replace '[{}]', '').ToUpperInvariant()
-`$paths = @(
-    'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*',
-    'HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*'
-)
-`$match = Get-ItemProperty -Path `$paths -ErrorAction SilentlyContinue |
-    Where-Object { (`$_.PSChildName -replace '[{}]', '').ToUpperInvariant() -eq `$guid }
-if (`$match) { exit 0 }
-exit 1
+    if ($Package.Type -eq 'MSI' -and $Package.Metadata.ProductCode) {
+        $code=(ConvertTo-Json -InputObject $Package.Metadata.ProductCode -Compress)
+        $detectScript=@"
+`$ErrorActionPreference='Stop'
+`$code=$code
+`$guid=( `$code -replace '[{}]','').ToUpperInvariant()
+`$paths=@('HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*','HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*')
+`$match=Get-ItemProperty -Path `$paths -ErrorAction SilentlyContinue | Where-Object { (`$_.PSChildName -replace '[{}]','').ToUpperInvariant() -eq `$guid }
+if (`$match) { exit 0 }; exit 1
 "@
     }
     else {
-        $displayName = Quote-PowerShellString ([string]$Package.Metadata.ProductName)
-        $detectScript = @"
-`$ErrorActionPreference = 'Stop'
-`$name = $displayName
-`$paths = @(
-    'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*',
-    'HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*'
-)
-`$match = Get-ItemProperty -Path `$paths -ErrorAction SilentlyContinue |
-    Where-Object { `$_.DisplayName -eq `$name }
-if (`$match) { exit 0 }
-exit 1
+        $name=(ConvertTo-Json -InputObject ([string]$Package.Metadata.ProductName) -Compress)
+        $detectScript=@"
+`$ErrorActionPreference='Stop'
+`$name=$name
+`$paths=@('HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*','HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*')
+`$match=Get-ItemProperty -Path `$paths -ErrorAction SilentlyContinue | Where-Object { `$_.DisplayName -eq `$name }
+if (`$match) { exit 0 }; exit 1
 "@
     }
 
-    if ($GenerateInstall) {
-        Set-Content -LiteralPath (Join-Path $Folder 'Install.ps1') -Value $installScript -Encoding UTF8
-    }
-    if ($GenerateUninstall) {
-        Set-Content -LiteralPath (Join-Path $Folder 'Uninstall.ps1') -Value $uninstallScript -Encoding UTF8
-    }
-    if ($GenerateDetect) {
-        Set-Content -LiteralPath (Join-Path $Folder 'Detect.ps1') -Value $detectScript -Encoding UTF8
-    }
+    if ($Install) { Set-Content -LiteralPath (Join-Path $Stage 'Install.ps1') -Value $installScript -Encoding UTF8 }
+    if ($Uninstall) { Set-Content -LiteralPath (Join-Path $Stage 'Uninstall.ps1') -Value $uninstallScript -Encoding UTF8 }
+    if ($Detect) { Set-Content -LiteralPath (Join-Path $Stage 'Detect.ps1') -Value $detectScript -Encoding UTF8 }
 }
 
-$form = New-Object System.Windows.Forms.Form
-$form.Text = 'Intune Packaging Factory - Local UAT Builder'
-$form.Size = [System.Drawing.Size]::new(850,700)
-$form.StartPosition = 'CenterScreen'
+# Ouder, bredere Windows Forms uiterlijk
+$form=New-Object System.Windows.Forms.Form
+$form.Text='Intune Packaging Factory - Local UAT Builder'
+$form.Size=[System.Drawing.Size]::new(820,690)
+$form.MinimumSize=[System.Drawing.Size]::new(820,690)
+$form.StartPosition='CenterScreen'
+$form.Font=[System.Drawing.Font]::new('Segoe UI',9)
 
-function Add-Label($text,$x,$y,$width=130,$parent=$form) {
-    $control = New-Object System.Windows.Forms.Label
-    $control.Text = $text
-    $control.Location = [System.Drawing.Point]::new($x,$y)
-    $control.Size = [System.Drawing.Size]::new($width,24)
-    $parent.Controls.Add($control)
-    $control
-}
+function Label-Control($text,$x,$y,$w=130,$parent=$form) { $c=New-Object System.Windows.Forms.Label; $c.Text=$text; $c.Location=[System.Drawing.Point]::new($x,$y); $c.Size=[System.Drawing.Size]::new($w,24); $parent.Controls.Add($c); $c }
+function Text-Control($x,$y,$w=510,$parent=$form) { $c=New-Object System.Windows.Forms.TextBox; $c.Location=[System.Drawing.Point]::new($x,$y); $c.Size=[System.Drawing.Size]::new($w,24); $parent.Controls.Add($c); $c }
+function Button-Control($text,$x,$y,$w=80,$parent=$form) { $c=New-Object System.Windows.Forms.Button; $c.Text=$text; $c.Location=[System.Drawing.Point]::new($x,$y); $c.Size=[System.Drawing.Size]::new($w,26); $parent.Controls.Add($c); $c }
+function Checkbox-Control($text,$x,$y,$parent) { $c=New-Object System.Windows.Forms.CheckBox; $c.Text=$text; $c.AutoSize=$true; $c.Checked=$true; $c.Location=[System.Drawing.Point]::new($x,$y); $parent.Controls.Add($c); $c }
 
-function Add-Text($x,$y,$width=550,$parent=$form) {
-    $control = New-Object System.Windows.Forms.TextBox
-    $control.Location = [System.Drawing.Point]::new($x,$y)
-    $control.Size = [System.Drawing.Size]::new($width,24)
-    $parent.Controls.Add($control)
-    $control
-}
+Label-Control 'Source Folder:' 20 20 | Out-Null
+$sourceBox=Text-Control 155 18 545
+$sourceBrowse=Button-Control 'Browse...' 710 17
 
-function Add-Button($text,$x,$y,$width=85,$parent=$form) {
-    $control = New-Object System.Windows.Forms.Button
-    $control.Text = $text
-    $control.Location = [System.Drawing.Point]::new($x,$y)
-    $control.Size = [System.Drawing.Size]::new($width,26)
-    $parent.Controls.Add($control)
-    $control
-}
+Label-Control 'Output Folder:' 20 58 | Out-Null
+$outputBox=Text-Control 155 56 545
+$outputBrowse=Button-Control 'Browse...' 710 55
 
-Add-Label 'Source Folder:' 20 18 | Out-Null
-$sourceBox = Add-Text 155 16 585
-$sourceBrowse = Add-Button 'Browse...' 755 15
-
-Add-Label 'Output Folder:' 20 54 | Out-Null
-$outputBox = Add-Text 155 52 585
-$outputBrowse = Add-Button 'Browse...' 755 51
-
-$metadataGroup = New-Object System.Windows.Forms.GroupBox
-$metadataGroup.Text = 'Application metadata'
-$metadataGroup.Location = [System.Drawing.Point]::new(20,88)
-$metadataGroup.Size = [System.Drawing.Size]::new(820,185)
+$metadataGroup=New-Object System.Windows.Forms.GroupBox
+$metadataGroup.Text='Application metadata'
+$metadataGroup.Location=[System.Drawing.Point]::new(20,95)
+$metadataGroup.Size=[System.Drawing.Size]::new(770,190)
 $form.Controls.Add($metadataGroup)
 
-function Add-MetadataField($labelText,$y) {
-    Add-Label $labelText 12 $y 125 $metadataGroup | Out-Null
-    $field = Add-Text 140 ($y - 3) 590 $metadataGroup
-    $field
-}
+function Metadata-Field($label,$y) { Label-Control $label 12 $y 125 $metadataGroup | Out-Null; Text-Control 140 ($y-3) 600 $metadataGroup }
+$nameBox=Metadata-Field 'Display name:' 30
+$versionBox=Metadata-Field 'Version:' 60
+$publisherBox=Metadata-Field 'Publisher:' 90
+$installBox=Metadata-Field 'EXE install command:' 120
+$uninstallBox=Metadata-Field 'EXE uninstall command:' 150
 
-$nameBox = Add-MetadataField 'Display name:' 28
-$versionBox = Add-MetadataField 'Version:' 58
-$publisherBox = Add-MetadataField 'Publisher:' 88
-$installBox = Add-MetadataField 'EXE install command:' 118
-$uninstallBox = Add-MetadataField 'EXE uninstall command:' 148
-
-$options = New-Object System.Windows.Forms.GroupBox
-$options.Text = 'Output options'
-$options.Location = [System.Drawing.Point]::new(20,282)
-$options.Size = [System.Drawing.Size]::new(820,66)
+$options=New-Object System.Windows.Forms.GroupBox
+$options.Text='Output options'
+$options.Location=[System.Drawing.Point]::new(20,295)
+$options.Size=[System.Drawing.Size]::new(770,75)
 $form.Controls.Add($options)
+$detectCheck=Checkbox-Control 'Generate Detect.ps1' 15 28 $options
+$installCheck=Checkbox-Control 'Generate Install.ps1' 190 28 $options
+$uninstallCheck=Checkbox-Control 'Generate Uninstall.ps1' 370 28 $options
+$intuneCheck=Checkbox-Control 'Create .intunewin' 570 28 $options
 
-function Add-Checkbox($text,$x,$y,$parent) {
-    $control = New-Object System.Windows.Forms.CheckBox
-    $control.Text = $text
-    $control.Checked = $true
-    $control.AutoSize = $true
-    $control.Location = [System.Drawing.Point]::new($x,$y)
-    $parent.Controls.Add($control)
-    $control
-}
+$jsonCheck=New-Object System.Windows.Forms.CheckBox
+$jsonCheck.Text='Create Intune JSON'; $jsonCheck.Checked=$true; $jsonCheck.AutoSize=$true
+$jsonCheck.Location=[System.Drawing.Point]::new(20,370); $form.Controls.Add($jsonCheck)
 
-$detectCheck = Add-Checkbox 'Generate Detect.ps1' 15 27 $options
-$installCheck = Add-Checkbox 'Generate Install.ps1' 185 27 $options
-$uninstallCheck = Add-Checkbox 'Generate Uninstall.ps1' 365 27 $options
-$intuneWinCheck = Add-Checkbox 'Create .intunewin' 570 27 $options
+Label-Control 'Icon file:' 20 400 | Out-Null
+$iconBox=Text-Control 155 398 545
+$iconBrowse=Button-Control 'Browse...' 710 397
 
-$jsonCheck = New-Object System.Windows.Forms.CheckBox
-$jsonCheck.Text = 'Create Intune JSON'
-$jsonCheck.Checked = $true
-$jsonCheck.AutoSize = $true
-$jsonCheck.Location = [System.Drawing.Point]::new(20,358)
-$form.Controls.Add($jsonCheck)
+Label-Control 'Icon HTTPS URL:' 20 438 130 | Out-Null
+$iconUrlBox=Text-Control 155 436 545
+$iconDownload=Button-Control 'Download' 710 435
 
-Add-Label 'Icon file:' 20 393 | Out-Null
-$iconBox = Add-Text 155 391 585
-$iconBrowse = Add-Button 'Browse...' 755 390
+$process=Button-Control 'Process Package' 20 470 150
+$process.Font=[System.Drawing.Font]::new('Segoe UI',10,[System.Drawing.FontStyle]::Bold)
 
-Add-Label 'Icon HTTPS URL:' 20 429 130 | Out-Null
-$iconUrlBox = Add-Text 155 427 585
-$iconDownload = Add-Button 'Download' 755 426
-
-$processButton = Add-Button 'Process Package' 20 465 160
-$processButton.Font = [System.Drawing.Font]::new('Segoe UI',10,[System.Drawing.FontStyle]::Bold)
-
-$status = New-Object System.Windows.Forms.TextBox
-$status.Location = [System.Drawing.Point]::new(20,510)
-$status.Size = [System.Drawing.Size]::new(820,135)
-$status.Multiline = $true
-$status.ScrollBars = 'Vertical'
-$status.ReadOnly = $true
+$status=New-Object System.Windows.Forms.TextBox
+$status.Location=[System.Drawing.Point]::new(20,510); $status.Size=[System.Drawing.Size]::new(770,125)
+$status.Multiline=$true; $status.ScrollBars='Vertical'; $status.ReadOnly=$true
 $form.Controls.Add($status)
 
-$folderDialog = New-Object System.Windows.Forms.FolderBrowserDialog
+$folderDialog=New-Object System.Windows.Forms.FolderBrowserDialog
 
 function Update-Metadata {
-    if (-not (Test-Path -LiteralPath $sourceBox.Text -PathType Container)) {
-        return
-    }
-
-    $source = (Resolve-Path -LiteralPath $sourceBox.Text -ErrorAction Stop).ProviderPath
-
-    $children = @(
-        Get-ChildItem -LiteralPath $source -Directory -ErrorAction Stop |
-            Where-Object { $_.Name -notin @('Files','Content','SourceFiles') } |
-            Where-Object {
-                $null -ne (
-                    Get-ChildItem -LiteralPath $_.FullName -File -Recurse -ErrorAction SilentlyContinue |
-                        Where-Object { $_.Extension -in @('.msi','.exe') } |
-                        Select-Object -First 1
-                )
-            }
-    )
-
+    if (-not (Test-Path -LiteralPath $sourceBox.Text -PathType Container)) { return }
+    $source=(Resolve-Path -LiteralPath $sourceBox.Text).ProviderPath
+    $children=@(Get-ChildItem -LiteralPath $source -Directory -ErrorAction SilentlyContinue | Where-Object {
+        $null -ne (Get-ChildItem -LiteralPath $_.FullName -File -Recurse -ErrorAction SilentlyContinue | Where-Object Extension -In @('.msi','.exe') | Select-Object -First 1)
+    })
     if ($children.Count -gt 1) {
-        $nameBox.Text = ''
-        $versionBox.Text = ''
-        $publisherBox.Text = ''
-        $status.AppendText("Root folder: $($children.Count) packages found. Each package keeps its own metadata.`r`n")
+        $nameBox.Text=''; $versionBox.Text=''; $publisherBox.Text=''
+        $status.AppendText("Bronmap bevat $($children.Count) pakketten. Metadata wordt per pakket verwerkt.`r`n")
         return
     }
-
-    $metadataFolder = if ($children.Count -eq 1) { $children[0].FullName } else { $source }
-
+    $metadataFolder=if ($children.Count -eq 1) { $children[0].FullName } else { $source }
     try {
-        $package = Get-PackageInfo -PackageFolder $metadataFolder
-        $nameBox.Text = [string]$package.Metadata.ProductName
-        $versionBox.Text = [string]$package.Metadata.ProductVersion
-        $publisherBox.Text = [string]$package.Metadata.Manufacturer
-        $status.AppendText("Metadata loaded: $($nameBox.Text) | $($versionBox.Text) | $($publisherBox.Text)`r`n")
-    }
-    catch {
-        $status.AppendText("Metadata could not be loaded: $($_.Exception.Message)`r`n")
-    }
+        $package=Get-PackageInfo -Folder $metadataFolder
+        $nameBox.Text=[string]$package.Metadata.ProductName
+        $versionBox.Text=[string]$package.Metadata.ProductVersion
+        $publisherBox.Text=[string]$package.Metadata.Manufacturer
+        $status.AppendText("Metadata geladen: $($nameBox.Text) | $($versionBox.Text) | $($publisherBox.Text)`r`n")
+    } catch { $status.AppendText("Metadata kon niet worden geladen: $($_.Exception.Message)`r`n") }
 }
 
-$sourceBrowse.Add_Click({
-    if ($folderDialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
-        $sourceBox.Text = $folderDialog.SelectedPath
-        if ([string]::IsNullOrWhiteSpace($outputBox.Text)) {
-            $outputBox.Text = Join-Path (Split-Path $folderDialog.SelectedPath -Parent) 'IntuneOutput'
-        }
-        Update-Metadata
-    }
-})
-
-$outputBrowse.Add_Click({
-    if ($folderDialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
-        $outputBox.Text = $folderDialog.SelectedPath
-    }
-})
-
-$iconBrowse.Add_Click({
-    $dialog = New-Object System.Windows.Forms.OpenFileDialog
-    $dialog.Filter = 'Icon images (*.png;*.jpg;*.jpeg)|*.png;*.jpg;*.jpeg|All files (*.*)|*.*'
-    if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
-        $iconBox.Text = $dialog.FileName
-    }
-})
+$sourceBrowse.Add_Click({ if ($folderDialog.ShowDialog() -eq 'OK') { $sourceBox.Text=$folderDialog.SelectedPath; if (-not $outputBox.Text) { $outputBox.Text=Join-Path (Split-Path $folderDialog.SelectedPath -Parent) 'IntuneOutput' }; Update-Metadata } })
+$outputBrowse.Add_Click({ if ($folderDialog.ShowDialog() -eq 'OK') { $outputBox.Text=$folderDialog.SelectedPath } })
+$iconBrowse.Add_Click({ $d=New-Object System.Windows.Forms.OpenFileDialog; $d.Filter='Afbeeldingen (*.png;*.jpg;*.jpeg)|*.png;*.jpg;*.jpeg|Alle bestanden (*.*)|*.*'; if ($d.ShowDialog() -eq 'OK') { $iconBox.Text=$d.FileName } })
 
 $iconDownload.Add_Click({
     try {
-        $uri = [Uri]$iconUrlBox.Text.Trim()
-        if ($uri.Scheme -ne 'https') { throw 'Use an HTTPS URL.' }
-        if ([string]::IsNullOrWhiteSpace($outputBox.Text)) { throw 'Select an output folder first.' }
-
-        $iconFolder = Join-Path $outputBox.Text 'Icons'
-        [void](New-Item -ItemType Directory -Path $iconFolder -Force)
-        $extension = [IO.Path]::GetExtension($uri.AbsolutePath)
-        if ($extension -notin @('.png','.jpg','.jpeg')) { $extension = '.png' }
-        $iconPath = Join-Path $iconFolder ('AppIcon' + $extension)
-        Invoke-WebRequest -Uri $uri -OutFile $iconPath -UseBasicParsing -TimeoutSec 30
-        $iconBox.Text = $iconPath
-        $status.AppendText("Icon downloaded: $iconPath`r`n")
-    }
-    catch {
-        [void][System.Windows.Forms.MessageBox]::Show($_.Exception.Message,'Icon download failed')
-    }
+        $uri=[Uri]$iconUrlBox.Text.Trim(); if ($uri.Scheme-ne 'https') { throw 'Gebruik een HTTPS-URL.' }
+        if (-not $outputBox.Text) { throw 'Kies eerst een uitvoermap.' }
+        $dir=Join-Path $outputBox.Text 'Icons'; [void](New-Item -ItemType Directory -Path $dir -Force)
+        $ext=[IO.Path]::GetExtension($uri.AbsolutePath); if ($ext-notin @('.png','.jpg','.jpeg')) { $ext='.png' }
+        $dest=Join-Path $dir ('AppIcon'+$ext)
+        Invoke-WebRequest -Uri $uri -OutFile $dest -UseBasicParsing -TimeoutSec 30
+        $iconBox.Text=$dest; $status.AppendText("Icoon gedownload: $dest`r`n")
+    } catch { [void][System.Windows.Forms.MessageBox]::Show($_.Exception.Message,'Icoon downloaden mislukt') }
 })
 
-$processButton.Add_Click({
-    $processButton.Enabled = $false
-
+$process.Add_Click({
+    $process.Enabled=$false
     try {
-        if (-not (Test-Path -LiteralPath $sourceBox.Text -PathType Container)) {
-            throw 'Select a valid source folder.'
-        }
-        if ([string]::IsNullOrWhiteSpace($outputBox.Text)) {
-            throw 'Select an output folder.'
-        }
-
-        $source = (Resolve-Path -LiteralPath $sourceBox.Text).ProviderPath
-        $output = [IO.Path]::GetFullPath($outputBox.Text)
-
-        if ($output.StartsWith($source.TrimEnd('\') + '\',[StringComparison]::OrdinalIgnoreCase)) {
-            throw 'Output folder must be outside the source folder.'
-        }
-
+        if (-not (Test-Path -LiteralPath $sourceBox.Text -PathType Container)) { throw 'Kies een geldige bronmap.' }
+        if (-not $outputBox.Text) { throw 'Kies een uitvoermap.' }
+        $source=(Resolve-Path -LiteralPath $sourceBox.Text).ProviderPath
+        $output=[IO.Path]::GetFullPath($outputBox.Text)
+        if ($output.StartsWith($source.TrimEnd('\')+'\',[StringComparison]::OrdinalIgnoreCase)) { throw 'De uitvoermap moet buiten de bronmap staan.' }
         [void](New-Item -ItemType Directory -Path $output -Force)
         $status.Clear()
 
-        $children = @(
-            Get-ChildItem -LiteralPath $source -Directory -ErrorAction Stop |
-                Where-Object { $_.Name -notin @('Files','Content','SourceFiles') } |
-                Where-Object {
-                    $null -ne (
-                        Get-ChildItem -LiteralPath $_.FullName -File -Recurse -ErrorAction SilentlyContinue |
-                            Where-Object { $_.Extension -in @('.msi','.exe') } |
-                            Select-Object -First 1
-                    )
-                }
-        )
+        $children=@(Get-ChildItem -LiteralPath $source -Directory -ErrorAction SilentlyContinue | Where-Object {
+            $null-ne (Get-ChildItem -LiteralPath $_.FullName -File -Recurse -ErrorAction SilentlyContinue | Where-Object Extension -In @('.msi','.exe') | Select-Object -First 1)
+        })
+        $folders=if ($children.Count) { $children } else { @(Get-Item -LiteralPath $source) }
 
-        if ($children.Count -gt 0) {
-            $packageFolders = $children
-        }
-        else {
-            $sourceInstallers = @(
-                Get-ChildItem -LiteralPath $source -File -Recurse -ErrorAction Stop |
-                    Where-Object { $_.Extension -in @('.msi','.exe') }
-            )
-            if ($sourceInstallers.Count -eq 0) { throw 'No MSI or EXE installer found.' }
-            $packageFolders = @(Get-Item -LiteralPath $source)
-        }
+        foreach ($folder in $folders) {
+            $package=Get-PackageInfo -Folder $folder.FullName
+            $single=$folders.Count-eq 1
+            $displayName=if ($single-and $nameBox.Text) { $nameBox.Text } else { $package.Metadata.ProductName }
+            $version=if ($single-and $versionBox.Text) { $versionBox.Text } else { $package.Metadata.ProductVersion }
+            $publisher=if ($single-and $publisherBox.Text) { $publisherBox.Text } else { $package.Metadata.Manufacturer }
+            if (-not $displayName) { $displayName=$folder.Name }
 
-        foreach ($folder in $packageFolders) {
-            $package = Get-PackageInfo -PackageFolder $folder.FullName
-            $single = $packageFolders.Count -eq 1
+            if ($package.Type-eq 'MSI'-and -not $package.Metadata.ProductCode) { throw "MSI ProductCode ontbreekt voor '$displayName'." }
+            if ($package.Type-eq 'EXE'-and (-not $installBox.Text-or -not $uninstallBox.Text)) { throw "EXE-pakket '$displayName' vereist expliciete installatie- en verwijderingscommandos." }
 
-            $displayName = if ($single -and $nameBox.Text) { $nameBox.Text } else { $package.Metadata.ProductName }
-            $version = if ($single -and $versionBox.Text) { $versionBox.Text } else { $package.Metadata.ProductVersion }
-            $publisher = if ($single -and $publisherBox.Text) { $publisherBox.Text } else { $package.Metadata.Manufacturer }
-
-            if ([string]::IsNullOrWhiteSpace($displayName)) {
-                $displayName = Split-Path $folder.FullName -Leaf
-            }
-
-            $packageOutput = Join-Path $output (Split-Path $folder.FullName -Leaf)
+            $packageOutput=Join-Path $output $folder.Name
             [void](New-Item -ItemType Directory -Path $packageOutput -Force)
-
-            $stage = Join-Path ([IO.Path]::GetTempPath()) ('IntunePackagingFactory-' + [Guid]::NewGuid().ToString('N'))
+            $stage=Join-Path ([IO.Path]::GetTempPath()) ('IPF-'+[Guid]::NewGuid().ToString('N'))
             [void](New-Item -ItemType Directory -Path $stage -Force)
 
-            $intuneWinPath = $null
-
             try {
-                Get-ChildItem -LiteralPath $folder.FullName -Force |
-                    Copy-Item -Destination $stage -Recurse -Force
+                Get-ChildItem -LiteralPath $folder.FullName -Force | Copy-Item -Destination $stage -Recurse -Force
 
-                if ($package.InstallerType -eq 'MSI') {
-                    if ([string]::IsNullOrWhiteSpace($package.Metadata.ProductCode)) {
-                        throw "MSI ProductCode is missing for '$displayName'."
-                    }
-                    $installCommand = "msiexec.exe /i `"$($package.SetupRelativePath)`" /qn /norestart"
-                    $uninstallCommand = "msiexec.exe /x $($package.Metadata.ProductCode) /qn /norestart"
-                }
-                else {
-                    if ([string]::IsNullOrWhiteSpace($installBox.Text) -or [string]::IsNullOrWhiteSpace($uninstallBox.Text)) {
-                        throw "EXE package '$displayName' requires explicit install and uninstall command lines."
-                    }
-                    $installCommand = $installBox.Text
-                    $uninstallCommand = $uninstallBox.Text
+                $installCommand=if ($package.Type-eq 'MSI') { "msiexec.exe /i `"$($package.RelativeSetup)`" /qn /norestart" } else { $installBox.Text }
+                $uninstallCommand=if ($package.Type-eq 'MSI') { "msiexec.exe /x $($package.Metadata.ProductCode) /qn /norestart" } else { $uninstallBox.Text }
+
+                Write-Scripts -Package $package -Stage $stage -InstallCommand $installCommand -UninstallCommand $uninstallCommand -Install $installCheck.Checked -Uninstall $uninstallCheck.Checked -Detect $detectCheck.Checked
+
+                foreach ($name in @('Install.ps1','Uninstall.ps1','Detect.ps1')) {
+                    $include=switch ($name) { 'Install.ps1' { $installCheck.Checked }; 'Uninstall.ps1' { $uninstallCheck.Checked }; 'Detect.ps1' { $detectCheck.Checked } }
+                    $script=Join-Path $stage $name
+                    if ($include-and (Test-Path -LiteralPath $script -PathType Leaf)) { Copy-Item -LiteralPath $script -Destination (Join-Path $packageOutput $name) -Force }
                 }
 
-                Write-PackageScripts `
-                    -Package $package `
-                    -Folder $stage `
-                    -InstallCommand $installCommand `
-                    -UninstallCommand $uninstallCommand `
-                    -GenerateInstall $installCheck.Checked `
-                    -GenerateUninstall $uninstallCheck.Checked `
-                    -GenerateDetect $detectCheck.Checked
-
-                foreach ($scriptName in @('Install.ps1','Uninstall.ps1','Detect.ps1')) {
-                    $include = switch ($scriptName) {
-                        'Install.ps1' { $installCheck.Checked }
-                        'Uninstall.ps1' { $uninstallCheck.Checked }
-                        'Detect.ps1' { $detectCheck.Checked }
-                    }
-                    $sourceScript = Join-Path $stage $scriptName
-                    if ($include -and (Test-Path -LiteralPath $sourceScript -PathType Leaf)) {
-                        Copy-Item -LiteralPath $sourceScript -Destination (Join-Path $packageOutput $scriptName) -Force
+                $intuneWin=$null
+                if ($intuneCheck.Checked) {
+                    if (-not (Test-Path -LiteralPath $intuneWinTool -PathType Leaf)) { throw "IntuneWinAppUtil.exe niet gevonden: $intuneWinTool" }
+                    $setupForPacking=if ($installCheck.Checked) { 'Install.ps1' } else { $package.RelativeSetup }
+                    $args="-c `"$stage`" -s `"$setupForPacking`" -o `"$packageOutput`" -q"
+                    $packer=Start-Process -FilePath $intuneWinTool -ArgumentList $args -Wait -PassThru -WindowStyle Hidden
+                    if ($packer.ExitCode-ne 0) { throw "IntuneWinAppUtil is mislukt: exitcode $($packer.ExitCode)." }
+                    $intuneWin=Join-Path $packageOutput ([IO.Path]::GetFileNameWithoutExtension($setupForPacking)+'.intunewin')
+                    if (-not (Test-Path -LiteralPath $intuneWin -PathType Leaf)) {
+                        $found=Get-ChildItem -LiteralPath $packageOutput -Filter '*.intunewin' -File | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+                        if ($found) { $intuneWin=$found.FullName } else { throw 'Geen .intunewin-bestand geproduceerd.' }
                     }
                 }
 
-                if ($intuneWinCheck.Checked) {
-                    if (-not (Test-Path -LiteralPath $toolPath -PathType Leaf)) {
-                        throw "IntuneWinAppUtil.exe was not found at '$toolPath'."
-                    }
-
-                    $setupForPackaging = if ($installCheck.Checked) { 'Install.ps1' } else { $package.SetupRelativePath }
-                    $arguments = "-c `"$stage`" -s `"$setupForPackaging`" -o `"$packageOutput`" -q"
-                    $packager = Start-Process -FilePath $toolPath -ArgumentList $arguments -Wait -PassThru -WindowStyle Hidden
-
-                    if ($packager.ExitCode -ne 0) {
-                        throw "IntuneWinAppUtil failed for '$displayName' with exit code $($packager.ExitCode)."
-                    }
-
-                    $intuneWinPath = Join-Path $packageOutput ([IO.Path]::GetFileNameWithoutExtension($setupForPackaging) + '.intunewin')
-                    if (-not (Test-Path -LiteralPath $intuneWinPath -PathType Leaf)) {
-                        $latest = Get-ChildItem -LiteralPath $packageOutput -Filter '*.intunewin' -File |
-                            Sort-Object LastWriteTime -Descending |
-                            Select-Object -First 1
-                        if ($latest) { $intuneWinPath = $latest.FullName }
-                        else { throw 'IntuneWinAppUtil completed but no .intunewin file was found.' }
-                    }
-                }
-
-                $iconPath = $null
-                if ($iconBox.Text -and (Test-Path -LiteralPath $iconBox.Text -PathType Leaf)) {
-                    $iconPath = Join-Path $packageOutput (Split-Path $iconBox.Text -Leaf)
-                    Copy-Item -LiteralPath $iconBox.Text -Destination $iconPath -Force
-                }
+                $icon=$null
+                if ($iconBox.Text-and (Test-Path -LiteralPath $iconBox.Text -PathType Leaf)) { $icon=Join-Path $packageOutput (Split-Path $iconBox.Text -Leaf); Copy-Item -LiteralPath $iconBox.Text -Destination $icon -Force }
 
                 if ($jsonCheck.Checked) {
-                    $detectionRules = if ($package.InstallerType -eq 'MSI') {
-                        @(@{
-                            type = 'msiProductCode'
-                            productCode = $package.Metadata.ProductCode
-                            productVersion = $version
-                            detectionType = 'exists'
-                        })
+                    $rules=if ($package.Type-eq 'MSI') { @(@{ type='msiProductCode'; productCode=$package.Metadata.ProductCode; productVersion=$version; detectionType='exists' }) } else { @(@{ type='customScript'; scriptFile='Detect.ps1'; requiresUatReview=$true }) }
+                    $manifest=[ordered]@{
+                        schemaVersion='1.0'; preparationOnly=$true; uploadedToIntune=$false; assigned=$false
+                        '@odata.type'='#microsoft.graph.win32LobApp'; displayName=$displayName; displayVersion=$version
+                        description="$displayName $version"; publisher=$publisher
+                        installCommandLine=if ($installCheck.Checked) { 'powershell.exe -ExecutionPolicy Bypass -File .\Install.ps1' } else { $installCommand }
+                        uninstallCommandLine=if ($uninstallCheck.Checked) { 'powershell.exe -ExecutionPolicy Bypass -File .\Uninstall.ps1' } else { $uninstallCommand }
+                        installerType=$package.Type; productCode=$package.Metadata.ProductCode; detectionRules=$rules
+                        sourceFolder=$package.Folder; setupFile=$package.Setup.Name; intuneWinFile=$intuneWin; iconFile=$icon
+                        minimumSupportedOperatingSystem=@{ v10_1607=$true }
                     }
-                    else {
-                        @(@{
-                            type = 'customScript'
-                            scriptFile = 'Detect.ps1'
-                            requiresUatReview = $true
-                        })
+                    if ($icon) {
+                        $bytes=[IO.File]::ReadAllBytes($icon); $mime=if ([IO.Path]::GetExtension($icon)-ieq '.png') { 'image/png' } else { 'image/jpeg' }
+                        $manifest.icon=@{ '@odata.type'='#microsoft.graph.mimeContent'; type=$mime; value=[Convert]::ToBase64String($bytes) }
                     }
-
-                    $manifest = [ordered]@{
-                        schemaVersion = '1.0'
-                        preparationOnly = $true
-                        uploadedToIntune = $false
-                        assigned = $false
-                        '@odata.type' = '#microsoft.graph.win32LobApp'
-                        displayName = $displayName
-                        displayVersion = $version
-                        description = "$displayName $version"
-                        publisher = $publisher
-                        installCommandLine = if ($installCheck.Checked) {
-                            'powershell.exe -ExecutionPolicy Bypass -File .\Install.ps1'
-                        } else {
-                            $installCommand
-                        }
-                        uninstallCommandLine = if ($uninstallCheck.Checked) {
-                            'powershell.exe -ExecutionPolicy Bypass -File .\Uninstall.ps1'
-                        } else {
-                            $uninstallCommand
-                        }
-                        installerType = $package.InstallerType
-                        productCode = $package.Metadata.ProductCode
-                        detectionRules = $detectionRules
-                        sourceFolder = $package.PackageFolder
-                        setupFile = $package.SetupName
-                        intuneWinFile = $intuneWinPath
-                        iconFile = $iconPath
-                        minimumSupportedOperatingSystem = @{ v10_1607 = $true }
-                    }
-
-                    if ($iconPath) {
-                        $iconBytes = [IO.File]::ReadAllBytes($iconPath)
-                        $mime = if ([IO.Path]::GetExtension($iconPath) -ieq '.png') { 'image/png' } else { 'image/jpeg' }
-                        $manifest.icon = @{
-                            '@odata.type' = '#microsoft.graph.mimeContent'
-                            type = $mime
-                            value = [Convert]::ToBase64String($iconBytes)
-                        }
-                    }
-
-                    $manifest | ConvertTo-Json -Depth 10 |
-                        Set-Content -LiteralPath (Join-Path $packageOutput 'IntuneImport.json') -Encoding UTF8
+                    $manifest|ConvertTo-Json -Depth 10|Set-Content -LiteralPath (Join-Path $packageOutput 'IntuneImport.json') -Encoding UTF8
                 }
 
-                $status.AppendText("Prepared: $displayName $version`r`nOutput: $packageOutput`r`n")
-                if ($intuneWinPath) { $status.AppendText("IntuneWin: $intuneWinPath`r`n") }
+                $status.AppendText("Gereed: $displayName $version`r`nUitvoer: $packageOutput`r`n")
+                if ($intuneWin) { $status.AppendText("IntuneWin: $intuneWin`r`n") }
                 if ($jsonCheck.Checked) { $status.AppendText("JSON: $(Join-Path $packageOutput 'IntuneImport.json')`r`n") }
                 $status.AppendText("`r`n")
             }
-            finally {
-                if (Test-Path -LiteralPath $stage) {
-                    Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue
-                }
-            }
+            finally { if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue } }
         }
-
-        [void][System.Windows.Forms.MessageBox]::Show(
-            'Package preparation completed. Review and test in UAT. Nothing was uploaded or assigned to Intune.',
-            'Complete'
-        )
+        [void][System.Windows.Forms.MessageBox]::Show('Pakketvoorbereiding gereed. Controleer en test in UAT. Er is niets naar Intune geupload of toegewezen.','Klaar')
     }
-    catch {
-        $status.AppendText("ERROR: $($_.Exception.Message)`r`n")
-        [void][System.Windows.Forms.MessageBox]::Show($_.Exception.Message,'Processing failed')
-    }
-    finally {
-        $processButton.Enabled = $true
-    }
+    catch { $status.AppendText("FOUT: $($_.Exception.Message)`r`n"); [void][System.Windows.Forms.MessageBox]::Show($_.Exception.Message,'Verwerken mislukt') }
+    finally { $process.Enabled=$true }
 })
 
 [void]$form.ShowDialog()
