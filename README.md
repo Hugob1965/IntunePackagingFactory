@@ -1,43 +1,37 @@
-# IntunePackagingFactory
+# Intune Packaging Factory
 
-PowerShell-based helper for analyzing application source folders as part of SCCM-to-Intune migration.
+PowerShell-based helper for preparing Win32 app packages for Microsoft Intune.
 
 ## Requirements
 
-- Windows 10/11 or Windows Server with Windows Installer available.
-- Windows PowerShell 5.1 (recommended for the Windows Forms picker and Windows Installer COM automation).
-- `IntuneWinAppUtil.exe` is included under `IntunePackagingFactory/Tools` for future packaging integration.
+- Windows 10/11 or Windows Server
+- Windows PowerShell 5.1
+- `IntuneWinAppUtil.exe` under `IntunePackagingFactory/Tools`
+- Windows Installer COM automation for MSI packages
 
-## Run the package scan
-
-Start PowerShell, change into the repository directory if desired, then run:
-
-```powershell
-.\IntunePackagingFactory\IntunePackagingFactory.ps1
-```
-
-The script loads modules relative to its own location, so it can also be started from a different current directory. Select the application source folder in the dialog. For an MSI package the scanner reads ProductName, ProductVersion, Manufacturer, and ProductCode from the MSI Property table. For EXE installers it displays embedded Windows version-resource metadata when available. It reports when metadata is missing or could not be read, rather than silently hiding the problem.
-
-When a folder contains multiple MSI files, the scan prefers an MSI located directly in the selected folder; otherwise it selects the alphabetically first MSI path and warns which one was used. Review this selection for multi-product source folders.
-
-## Modules
-
-- `Modules/Analyze-Package.psm1` scans MSI/EXE/MST/MSP files and extracts metadata.
-- `Modules/Generate-Scripts.psm1` exports `New-IntuneInstallScripts`. Supply explicit install and uninstall command lines; vendor-specific EXE switches are not guessed. Example:
+## Start
 
 ```powershell
-Import-Module .\IntunePackagingFactory\Modules\Generate-Scripts.psm1 -Force
-New-IntuneInstallScripts `
-  -SourceFolder 'C:\Packages\App' `
-  -InstallCommand 'msiexec.exe /i "Example.msi" /qn /norestart' `
-  -UninstallCommand 'msiexec.exe /x {PRODUCT-CODE} /qn /norestart' `
-  -OutputFolder 'C:\Packages\App\IntuneScripts'
+Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force
+& '.\IntunePackagingFactory\IntunePackagingFactory.ps1'
 ```
 
-The generated scripts check installer exit codes and use the package source as the install working directory. Review and test generated install/uninstall commands in a test environment before deployment.
+## GUI workflow
 
-- `Modules/Build-IntuneWin.psm1` is currently a placeholder; `.intunewin` creation is not implemented yet.
+1. Select a source package folder.
+2. Select an output folder.
+3. Review or change the detected app name, version, publisher, installer commands and product code.
+4. Choose detection, install, uninstall and IntuneWin/JSON output options.
+5. Optionally enter or browse for an icon.
+6. Press **Process Package**.
 
-## Troubleshooting missing MSI metadata
+The tool generates:
 
-The MSI reader uses the Windows Installer COM API in read-only mode. If metadata is still missing, check the warnings printed by the scan, confirm that the selected MSI is the actual application installer, and try running the scan from 64-bit Windows PowerShell 5.1. Some MSI files intentionally omit one or more standard properties.
+- `Install.ps1`
+- `Uninstall.ps1`
+- `Detect.ps1`
+- `App.intunewin` content
+- `IntuneImport.json`, containing Graph-style Win32 app metadata and detection rules
+- An icon copy when an icon can be found locally or downloaded
+
+The JSON is prepared for a later Microsoft Graph import and is not assigned or uploaded automatically.
