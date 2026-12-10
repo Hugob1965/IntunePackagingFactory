@@ -5,138 +5,70 @@ function Get-MsiProperties {
         [ValidateScript({ Test-Path -LiteralPath $_ -PathType Leaf })]
         [string]$MsiPath
     )
-
-    $installer = $null
-    $database = $null
-    $view = $null
+    $installer = $null; $database = $null; $view = $null; $record = $null
     $properties = @{}
-
     try {
-        # Windows Installer COM works with an absolute path most reliably.
         $resolvedPath = (Resolve-Path -LiteralPath $MsiPath -ErrorAction Stop).ProviderPath
         $installer = New-Object -ComObject WindowsInstaller.Installer
-        $database = $installer.OpenDatabase($resolvedPath, 0) # 0 = read-only
-        $view = $database.OpenView('SELECT * FROM `Property`')
+        $database = $installer.OpenDatabase($resolvedPath, 0)
+        $view = $database.OpenView('SELECT `Property`, `Value` FROM `Property`')
         $view.Execute()
-
-        while ($record = $view.Fetch()) {
+        while ($null -ne ($record = $view.Fetch())) {
             $key = $record.StringData(1)
-            $value = $record.StringData(2)
-            if ($key) {
-                $properties[$key] = $value
-            }
+            if ($key) { $properties[$key] = $record.StringData(2) }
             [void][Runtime.InteropServices.Marshal]::ReleaseComObject($record)
+            $record = $null
         }
-
-        return $properties
-    }
-    catch {
+        return ,$properties
+    } catch {
         throw "Could not read MSI metadata from '$MsiPath'. $($_.Exception.Message)"
-    }
-    finally {
-        if ($view) { [void][Runtime.InteropServices.Marshal]::ReleaseComObject($view) }
-        if ($database) { [void][Runtime.InteropServices.Marshal]::ReleaseComObject($database) }
-        if ($installer) { [void][Runtime.InteropServices.Marshal]::ReleaseComObject($installer) }
-        [GC]::Collect()
-        [GC]::WaitForPendingFinalizers()
+    } finally {
+        foreach ($com in @($record,$view,$database,$installer)) {
+            if ($null -ne $com -and [Runtime.InteropServices.Marshal]::IsComObject($com)) { [void][Runtime.InteropServices.Marshal]::ReleaseComObject($com) }
+        }
+        [GC]::Collect(); [GC]::WaitForPendingFinalizers()
     }
 }
 
 function Analyze-Package {
     [CmdletBinding()]
     param(
-        [Parameter(Mandatory)]
-        [ValidateScript({ Test-Path -LiteralPath $_ -PathType Container })]
-        [string]$PackagePath
+        [Parameter(Mandatory)][ValidateScript({ Test-Path -LiteralPath $_ -PathType Container })][string]$PackagePath
     )
-
-    $resolvedPackagePath = (Resolve-Path -LiteralPath $PackagePath -ErrorAction Stop).ProviderPath
-    Write-Host "`nAnalyzing Package...`n" -ForegroundColor Cyan
-
-    $files = @(Get-ChildItem -LiteralPath $resolvedPackagePath -File -Recurse -ErrorAction Stop)
-    $msiFiles = @($files | Where-Object { $_.Extension -ieq '.msi' } | Sort-Object FullName)
-    $exeFiles = @($files | Where-Object { $_.Extension -ieq '.exe' } | Sort-Object FullName)
-    $mstFiles = @($files | Where-Object { $_.Extension -ieq '.mst' })
-    $mspFiles = @($files | Where-Object { $_.Extension -ieq '.msp' })
+    $resolved = (Resolve-Path -LiteralPath $PackagePath -ErrorAction Stop).ProviderPath
+    $files = @(Get-ChildItem -LiteralPath $resolved -File -Recurse -ErrorAction Stop)
+    $msi = @($files | Where-Object Extension -IEQ '.msi' | Sort-Object FullName)
+    $exe = @($files | Where-Object Extension -IEQ '.exe' | Sort-Object FullName)
+    $mst = @($files | Where-Object Extension -IEQ '.mst')
+    $msp = @($files | Where-Object Extension -IEQ '.msp')
     $warnings = [System.Collections.Generic.List[string]]::new()
-
-    $primaryInstaller = $null
-    $installerType = 'Unknown'
-    if ($msiFiles.Count -gt 0) {
-        # Prefer an MSI in the package root; otherwise use the first stable, sorted match.
-        $primaryInstaller = $msiFiles | Where-Object { $_.DirectoryName -eq $resolvedPackagePath } | Select-Object -First 1
-        if (-not $primaryInstaller) { $primaryInstaller = $msiFiles[0] }
-        $installerType = 'MSI'
-        if ($msiFiles.Count -gt 1) {
-            $warnings.Add("Found $($msiFiles.Count) MSI files. Metadata is read from '$($primaryInstaller.Name)'; verify this is the main installer.")
-        }
-    }
-    elseif ($exeFiles.Count -gt 0) {
-        $primaryInstaller = $exeFiles[0]
-        $installerType = 'EXE'
-        if ($exeFiles.Count -gt 1) {
-            $warnings.Add("Found $($exeFiles.Count) EXE files. Version metadata is read from '$($primaryInstaller.Name)'.")
-        }
-    }
-    else {
-        $warnings.Add('No MSI or EXE installer was found in the selected folder.')
-    }
-
-    $productName = $null
-    $productVersion = $null
-    $manufacturer = $null
-    $productCode = $null
-    $msiPath = $null
-
-    if ($installerType -eq 'MSI') {
-        $msiPath = $primaryInstaller.FullName
+    $primary = $null; $type = 'Unknown'; $productName = $null; $version = $null; $manufacturer = $null; $productCode = $null; $msiPath = $null
+    if ($msi.Count) {
+        $primary = $msi | Where-Object DirectoryName -EQ $resolved | Select-Object -First 1
+        if (-not $primary) { $primary = $msi[0] }
+        $type = 'MSI'; $msiPath = $primary.FullName
         try {
-            $msiProperties = Get-MsiProperties -MsiPath $msiPath
-            $productName = $msiProperties['ProductName']
-            $productVersion = $msiProperties['ProductVersion']
-            $manufacturer = $msiProperties['Manufacturer']
-            $productCode = $msiProperties['ProductCode']
-
-            foreach ($item in @(
-                @{ Label = 'ProductName'; Value = $productName },
-                @{ Label = 'ProductVersion'; Value = $productVersion },
-                @{ Label = 'Manufacturer'; Value = $manufacturer },
-                @{ Label = 'ProductCode'; Value = $productCode }
-            )) {
-                if ([string]::IsNullOrWhiteSpace([string]$item.Value)) {
-                    $warnings.Add("MSI property '$($item.Label)' is missing or empty.")
-                }
+            $props = Get-MsiProperties -MsiPath $msiPath
+            $productName = $props['ProductName']; $version = $props['ProductVersion']; $manufacturer = $props['Manufacturer']; $productCode = $props['ProductCode']
+            foreach ($pair in @(@('ProductName',$productName),@('ProductVersion',$version),@('Manufacturer',$manufacturer),@('ProductCode',$productCode))) {
+                if ([string]::IsNullOrWhiteSpace([string]$pair[1])) { $warnings.Add("MSI property '$($pair[0])' is missing or empty.") }
             }
-        }
-        catch {
-            $warnings.Add($_.Exception.Message)
-        }
-    }
-    elseif ($primaryInstaller) {
-        $versionInfo = $primaryInstaller.VersionInfo
-        $productName = $versionInfo.ProductName
-        $productVersion = $versionInfo.ProductVersion
-        $manufacturer = $versionInfo.CompanyName
-        if (-not $productName) { $productName = [IO.Path]::GetFileNameWithoutExtension($primaryInstaller.Name) }
-        if (-not $productVersion) { $warnings.Add('Version information is not embedded in the EXE file.') }
-        if (-not $manufacturer) { $warnings.Add('Publisher information is not embedded in the EXE file.') }
-    }
-
+        } catch { $warnings.Add($_.Exception.Message) }
+        if ($msi.Count -gt 1) { $warnings.Add("Found $($msi.Count) MSI files; metadata is from '$($primary.Name)'. Verify it is the main installer.") }
+    } elseif ($exe.Count) {
+        $primary = $exe | Where-Object Name -NotMatch '^(Deploy-Application|PSAppDeployToolkit)\.exe$' | Select-Object -First 1
+        if (-not $primary) { $primary = $exe[0] }
+        $type = 'EXE'; $versionInfo = $primary.VersionInfo
+        $productName = $versionInfo.ProductName; $version = $versionInfo.ProductVersion; $manufacturer = $versionInfo.CompanyName
+        if (-not $productName) { $productName = [IO.Path]::GetFileNameWithoutExtension($primary.Name) }
+        if (-not $version) { $warnings.Add('Version information is not embedded in the EXE.') }
+        if (-not $manufacturer) { $warnings.Add('Publisher information is not embedded in the EXE.') }
+        if ($exe.Count -gt 1) { $warnings.Add("Found $($exe.Count) EXE files; metadata is from '$($primary.Name)'.") }
+    } else { $warnings.Add('No MSI or EXE installer was found.') }
     [PSCustomObject]@{
-        PackagePath     = $resolvedPackagePath
-        InstallerType   = $installerType
-        ProductName     = $productName
-        ProductVersion  = $productVersion
-        Manufacturer    = $manufacturer
-        ProductCode     = $productCode
-        MSI_Count       = $msiFiles.Count
-        EXE_Count       = $exeFiles.Count
-        MST_Count       = $mstFiles.Count
-        MSP_Count       = $mspFiles.Count
-        MSI_Path        = $msiPath
-        PrimaryFile     = if ($primaryInstaller) { $primaryInstaller.FullName } else { $null }
-        Warnings        = @($warnings)
+        PackagePath=$resolved; InstallerType=$type; ProductName=$productName; ProductVersion=$version; Manufacturer=$manufacturer; ProductCode=$productCode
+        MSI_Count=$msi.Count; EXE_Count=$exe.Count; MST_Count=$mst.Count; MSP_Count=$msp.Count; MSI_Path=$msiPath
+        PrimaryFile=if ($primary) { $primary.FullName } else { $null }; Warnings=@($warnings)
     }
 }
-
 Export-ModuleMember -Function Analyze-Package
